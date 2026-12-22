@@ -106,11 +106,36 @@ __attribute__((target("avx2,fma,f16c"))) float lm_avx2(const uint8_t *w, const v
             partial[j] += partial[j + step];
     return partial[0];
 }
+
+__attribute__((target("avx512f,avx512bw,fma,f16c")))
+float lm_avx512(const uint8_t *w, const void *act, int n) {
+    constexpr bool use_vnni = false, use_vbmi = false;
+#include "lm31_avx512.inc"
+}
+
+__attribute__((target("avx512f,avx512bw,fma,f16c,avx512vnni")))
+float lm_vnni(const uint8_t *w, const void *act, int n) {
+    constexpr bool use_vnni = true, use_vbmi = false;
+#include "lm31_avx512.inc"
+}
+
+__attribute__((target("avx512f,avx512bw,fma,f16c,avx512vnni,avx512vbmi")))
+float lm_vbmi(const uint8_t *w, const void *act, int n) {
+    constexpr bool use_vnni = true, use_vbmi = true;
+#include "lm31_avx512.inc"
+}
 #endif
 LmDot lm_kernel() {
 #if defined(__x86_64__) && defined(__GNUC__)
-    if (cpu_avx2_ok() && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c"))
+    if (cpu_avx2_ok() && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c")) {
+        // cpu_avx512_ok() also requires VBMI and VNNI for the i-quant kernels.
+        if (cpu_isa_cap() >= 3 && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) {
+            if (__builtin_cpu_supports("avx512vnni"))
+                return __builtin_cpu_supports("avx512vbmi") ? lm_vbmi : lm_vnni;
+            return lm_avx512;
+        }
         return lm_avx2;
+    }
 #endif
     return lm_scalar;
 }
