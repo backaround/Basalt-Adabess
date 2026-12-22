@@ -283,6 +283,14 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
 }
 
 bool dec_moe_layer_ok(const cpu::NativeFmt& f, bool has_peer) {
+    // Single GPU only: LM31 uses native_expert_grouped, not the peer or fused row kernels.
+    if (f.gu_type == GGML_TYPE_LM31_ROT) {
+        const char* enabled = std::getenv("BASALT_LM31_DEVICE_MOE");
+        // Default on. Explicit 0 or an unrecognized value keeps the host planner.
+        return (!enabled || (enabled[0] == '1' && !enabled[1])) && !has_peer &&
+               f.up_type == f.gu_type && f.d_type == f.gu_type && f.n_embd == 2048 && f.n_ff == 512 &&
+               !iq_old_kernels() && !native_grouped_v1();
+    }
     if (dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type, has_peer)) return true;
     // float-row layers: engine_run's start check (exl3_expert_supported) has already required the grouped kernels to cover them
     return !has_peer && f.gu_act == cpu::kNativeActF32 && f.up_type == f.gu_type && f.n_embd % kDmThreads == 0;
