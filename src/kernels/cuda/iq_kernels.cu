@@ -598,8 +598,9 @@ __device__ __forceinline__ float ada_ue4m3_to_f32_sw(uint32_t c) {
     return __uint_as_float((c << 20) + 0x3C000000u);
 }
 __device__ __forceinline__ void lm31_unpack_block(const uint8_t* __restrict__ blk, int (&q)[4][4], float (&sc)[4]) {
-    uint32_t sc4;
-    memcpy(&sc4, blk, 4);
+    // LM31 blobs, row offsets and the 36-byte block stride are word aligned.
+    const auto* words = reinterpret_cast<const uint32_t*>(blk);
+    uint32_t sc4 = __ldg(words);
     sc4 &= 0x7F7F7F7Fu;
 #if __CUDA_ARCH__ >= 890
     uint16_t lo = uint16_t(sc4 & 0xFFFFu), hi = uint16_t(sc4 >> 16);
@@ -617,9 +618,8 @@ __device__ __forceinline__ void lm31_unpack_block(const uint8_t* __restrict__ bl
 #endif
 #pragma unroll
     for (int sb = 0; sb < 4; ++sb) {
-        uint32_t w0, w1;
-        memcpy(&w0, blk + 4 + sb * 8, 4);
-        memcpy(&w1, blk + 4 + sb * 8 + 4, 4);
+        const uint32_t w0 = __ldg(words + 1 + 2 * sb);
+        const uint32_t w1 = __ldg(words + 2 + 2 * sb);
         q[sb][0] = lm31_dec4_lo(w0);
         q[sb][1] = lm31_dec4_lo(w1);
         q[sb][2] = lm31_dec4_hi(w0);
@@ -698,6 +698,8 @@ __global__ void __launch_bounds__(256) lm31_b16_dec_down_kernel(
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
     const block_q8_1* __restrict__ hq, float* __restrict__ out
 ) {
+    static_assert(sizeof(block_q8_1) == 9 * sizeof(int));
+    __shared__ int staged[GRP_NC * 16 * 9];
     const int ng = *n_groups;
     if (blockIdx.y >= ng) return;
     const int r = blockIdx.x * 32 + (threadIdx.x >> 3);
@@ -713,15 +715,21 @@ __global__ void __launch_bounds__(256) lm31_b16_dec_down_kernel(
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         for (int e = e0; e < e1; e += GRP_NC) {
             const int n = min(GRP_NC, e1 - e);
+            // All 32 output rows reuse the same 16 Q8 blocks per entry.
+            const auto* src = reinterpret_cast<const int*>(hq + (size_t) e * 16);
+            __syncthreads();  // Finish reading the previous chunk before overwriting it.
+            for (int i = threadIdx.x; i < n * 16 * 9; i += blockDim.x) staged[i] = src[i];
+            __syncthreads();
+            const auto* rows = reinterpret_cast<const block_q8_1*>(staged);
             if (n == 1) {
-                const block_q8_1* x = hq + (size_t) e * 16 + 2 * t;
+                const block_q8_1* x = rows + 2 * t;
                 float s = lm31_dot_64_q8(q, sc, x, x + 1);
 #pragma unroll
                 for (int o = 4; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
                 if (t == 0) out[(size_t) ent_dst[e] * 2048 + r] = s * gs;
             } else if (n == 2) {
-                const block_q8_1* xa = hq + (size_t) e * 16 + 2 * t;
-                const block_q8_1* xb = hq + (size_t) (e + 1) * 16 + 2 * t;
+                const block_q8_1* xa = rows + 2 * t;
+                const block_q8_1* xb = rows + 16 + 2 * t;
                 float sa = lm31_dot_64_q8(q, sc, xa, xa + 1);
                 float sb = lm31_dot_64_q8(q, sc, xb, xb + 1);
 #pragma unroll
@@ -736,7 +744,7 @@ __global__ void __launch_bounds__(256) lm31_b16_dec_down_kernel(
 #pragma unroll
                 for (int c = 0; c < GRP_NC; ++c)
                     if (c < n) {
-                        const block_q8_1* xc = hq + (size_t) (e + c) * 16 + 2 * t;
+                        const block_q8_1* xc = rows + c * 16 + 2 * t;
                         float v = lm31_dot_64_q8(q, sc, xc, xc + 1);
 #pragma unroll
                         for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
