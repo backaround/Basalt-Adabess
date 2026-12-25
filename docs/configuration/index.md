@@ -271,18 +271,25 @@ Diagnostic flags: [diagnostics](diagnostics.md).
 
 ## Control vectors
 
-A GGUF control vector added to the residual stream. The server's `sampling.experimental_speed_projection` switches it for
+Qwen4-35B-A3B accepts the Weightless GLP v1 file with
+`--control-vector /path/to/qwen4-perlayer-glp.gguf`. The file selects projection automatically.
+Each layer from 1 through 39 uses one unit direction across all four concatenated streams
+(8192 floats). Projection follows the FFN write. Use one file with per-layer directions.
+`--control-vector-scaled /path/to/qwen4-perlayer-glp.gguf:0.5` sets the projection strength to 0.5.
+The default strength is 1. Ordinary control vectors still operate on each stream separately.
+
+The server's `sampling.experimental_speed_projection` switches it for
 its requests: `false` runs them as the stock model, bit for bit. One engine has one switch, which every running slot shares.
 A split or a peer's prompt stage keeps it on every card: each stage applies the vector to the steered layers it reads.
 
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `control-vector` | entry or engine | file | off | Flash-Next only. A vector at scale 1. |
-| `control-vector-scaled` | entry or engine | `FILE:SCALE[,...]` | off | Flash-Next only. Vectors with their scales. |
-| `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
-| `cvec-mode` | entry or engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
-| `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+| `control-vector` | entry or engine | file | off | Qwen4exp. A vector at scale 1. |
+| `control-vector-scaled` | entry or engine | `FILE:SCALE[,...]` | off | Qwen4exp. Vectors with their scales. |
+| `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Qwen4exp. Layers it applies to, inclusive. |
+| `cvec-mode` | entry or engine | `add`, `project` | `add` | Qwen4exp. GLP always uses projection. `add`: h += s v. `project`: h -= s (h.v) v. |
+| `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Qwen4exp. GLP requires per-layer directions. Each layer's own direction, or layer L's everywhere. |
 
 ## Thinking in Responses output
 

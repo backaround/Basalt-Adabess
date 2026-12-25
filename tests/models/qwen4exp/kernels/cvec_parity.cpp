@@ -279,6 +279,45 @@ int main() {
         k::cvec_set_enabled(true);
     }
 
+    // Qwen4-35B GLP: one dot over the concatenated streams, including any pending FFN write.
+    {
+        constexpr int W = 2048, H = W * HC;
+        std::vector<float> joint(40 * H), scales(40);
+        float* v = joint.data() + 39 * H;
+        double norm = 0;
+        for (int i = 0; i < H; ++i) { v[i] = nd(rng); norm += (double) v[i] * v[i]; }
+        for (int i = 0; i < H; ++i) v[i] /= std::sqrt(norm);
+        scales[39] = 0.5f;
+        if (!k::cvec_upload(joint, scales, 0, 1, 39, W, HC, err)) return 2;
+        up(dbo, bo);
+        up(dinj, inj);
+        for (bool write : {false, true}) {
+            up(dR, R);
+            k::cvec_apply(dR, 39, T, D, dbo, N, dinj, HC, write, nullptr);
+            const auto got = down(dR, R.size());
+            double worst = 0;
+            for (int t = 0; t < T; ++t) {
+                std::vector<double> x(H);
+                double dot = 0;
+                for (int i = 0; i < H; ++i) {
+                    x[i] = R[t * D + i];
+                    if (write) x[i] += bo[t * N + i % W] * 2.0 / (1 + std::exp(-double(inj[t * HC + i / W]) / HC));
+                    dot += x[i] * v[i];
+                }
+                for (int i = 0; i < H; ++i) {
+                    double delta = std::abs(got[t * D + i] - (x[i] - 0.5 * dot * v[i]));
+                    worst = std::isfinite(delta) ? std::max(worst, delta) : INFINITY;
+                }
+                up(dR, R);
+                k::cvec_apply(dR + t * D, 39, 1, D, dbo + t * N, N, dinj + t * HC, HC, write, nullptr);
+                check(std::memcmp(down(dR + t * D, H).data(), got.data() + t * D, H * sizeof(float)) == 0,
+                      "GLP single token matches batch");
+            }
+            std::printf("GLP write=%d max absolute error %.9g\n", write, worst);
+            check(worst < 3e-6, "GLP matches double precision");
+        }
+    }
+
     std::printf(g_fail ? "cvec_parity: %d FAILED\n" : "cvec_parity: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

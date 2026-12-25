@@ -8,6 +8,8 @@
 //   project:  h <- h - s_l (h . v_l) v_l        v_l = d / |d|, s_l = |d|, d = the scaled direction
 //   add:      h <- h + d                        llama.cpp's stock additive control vector
 //
+// For GLP the same projection treats the hc streams as one stream-major vector of width hc * n_embd.
+// Ordinary vectors apply independently to each stream
 // for l in [first, last].  `d` is the GGUF's `direction.<src>` times the file's scale (summed over files), with
 // src = l (per-layer) or one fixed layer (single:L, project mode only), exactly as llama.cpp's loader places it;
 // layer 0 has no direction.  Off unless a vector is loaded (--control-vector-scaled); a loaded one is switched
@@ -23,7 +25,7 @@
 namespace basalt::kernels {
 
 struct Cvec {
-    const float* dir = nullptr;   ///< device, n_layers * n_embd: project = the unit v_l, add = d_l; zero rows elsewhere
+    const float* dir = nullptr;   ///< device, one row per layer: project = the unit v_l, add = d_l; zero rows elsewhere
     const float* s = nullptr;     ///< device, n_layers: project = s_l, add = 1; 0 = the layer is not steered
     const int* on = nullptr;      ///< device int: 0 = this request runs the stock model
     int mode = 0;                 ///< 0 = project, 1 = add
@@ -39,7 +41,7 @@ struct Cvec {
 /// The loaded vector (empty until `cvec_upload`).
 const Cvec& cvec();
 
-/// Upload a vector built by the loader: `dir` is n_layers * n_embd, `s` n_layers (see `Cvec`).  Starts ON.
+/// Upload a vector built by the loader: `dir` is n_layers * n_embd (times hc for GLP), `s` n_layers (see `Cvec`).  Starts ON.
 bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last,
                  int64_t n_embd, int64_t hc, std::string& err);
 

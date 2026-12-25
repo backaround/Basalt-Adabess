@@ -18,8 +18,11 @@ namespace basalt::models::qwen4exp::cli {
 // summed; layer 0 has none) and `llama_adapter_cvec::apply` with the projection-mode patch (project: the unit
 // direction and its norm as the scale), into the tables `cvec_upload` takes.  `summary` is what INFO reports.
 bool load_control_vectors(const Options& o, const basalt::core::ModelGeometry& g, std::string& summary, std::string& err) {
-    const int64_t L = g.n_layers, N = g.n_embd;
-    std::vector<float> data((size_t) (L * N), 0.0f);
+    const int64_t L = g.n_layers;
+    int64_t N = g.n_embd;
+    bool glp = false;
+    float alpha = 1.0f;
+    std::vector<float> data((size_t) (L * N));
     std::vector<bool> have((size_t) L, false);
     for (const auto& [path, scale] : o.cvec_files) {
         try {
@@ -30,31 +33,68 @@ bool load_control_vectors(const Options& o, const basalt::core::ModelGeometry& g
                 return false;
             }
             const basalt::MetaValue* hint = f.get("controlvector.model_hint");
-            if (hint != nullptr && hint->s != "qwen4exp")
+            if (const auto* version = f.get("glp.spec_version")) {
+                const auto* mode = f.get("glp.mode");
+                const auto* hook = f.get("glp.hook_point");
+                const auto* rank = f.get("glp.rank");
+                if (version->num() != 1 || !mode || mode->s != "project" || !rank || rank->num() != 1 ||
+                    !hook || hook->s != "residual_stream_post_layer" || !hint || hint->s != "qwen4-35b-a3b" ||
+                    L != 40 || g.n_embd != 2048 || g.hc != 4) {
+                    err = path + ": expected Qwen4-35B-A3B rank-1 post-layer GLP v1";
+                    return false;
+                }
+                if (o.cvec_files.size() != 1 || o.cvec_single >= 0 || !std::isfinite(scale)) {
+                    err = path + ": GLP requires one per-layer file with a finite scale";
+                    return false;
+                }
+                glp = true;
+                alpha = scale;
+                N = g.hc * g.n_embd;
+                data.resize((size_t) (L * N));
+            } else if (hint && hint->s != "qwen4exp") {
                 basalt::log::warn("basalt generate", "%s was made for '%s', not qwen4exp", path.c_str(), hint->s.c_str());
+            }
             int found = 0;
             for (const basalt::TensorInfo& t : f.tensors()) {
                 if (t.name.rfind("direction.", 0) != 0) continue;
                 const long l = std::strtol(t.name.c_str() + 10, nullptr, 10);
+                if (glp && (l < 1 || l >= L || t.shape.size() != 1)) {
+                    err = path + ": unexpected GLP tensor " + t.name;
+                    return false;
+                }
                 if (l < 1 || l >= L) continue;   // layer 0 has no vector; past the model is ignored, as in llama.cpp
                 if (t.type != 0 || t.elements() != (uint64_t) N) {
                     err = path + ": " + t.name + " must be " + std::to_string((long long) N) + " f32";
                     return false;
                 }
                 const float* src = reinterpret_cast<const float*>(f.tensor_data(t));
-                for (int64_t j = 0; j < N; ++j) data[(size_t) (l * N + j)] += scale * src[j];
+                float* dst = data.data() + l * N;
+                if (glp) {
+                    double norm2 = 0;
+                    for (int64_t j = 0; j < N; ++j) norm2 += (double) src[j] * src[j];
+                    if (have[l] || t.name != "direction." + std::to_string(l) || !std::isfinite(norm2) ||
+                        std::abs(norm2 - 1.0) > 1e-4) {
+                        err = path + ": invalid GLP direction " + t.name;
+                        return false;
+                    }
+                    std::copy_n(src, N, dst);
+                } else {
+                    for (int64_t j = 0; j < N; ++j) dst[j] += scale * src[j];
+                }
                 have[(size_t) l] = true;
                 ++found;
             }
+            if (glp && found != L - 1) { err = path + ": expected GLP layers 1..39"; return false; }
             if (found == 0) { err = path + ": no direction.<layer> tensors"; return false; }
         } catch (const std::exception& e) {
             err = e.what();
             return false;
         }
     }
+    const int mode = glp ? 0 : o.cvec_mode;
     const int first = o.cvec_first <= 0 ? 1 : o.cvec_first;
     const int last = (o.cvec_last <= 0 || o.cvec_last >= L) ? (int) L - 1 : o.cvec_last;
-    const int single = o.cvec_mode == 0 ? o.cvec_single : -1;
+    const int single = mode == 0 ? o.cvec_single : -1;
     if (single >= 0 && (single >= L || !have[(size_t) single])) {
         err = "--cvec-dir single:" + std::to_string(single) + ": the vector has no direction for that layer";
         return false;
@@ -65,7 +105,10 @@ bool load_control_vectors(const Options& o, const basalt::core::ModelGeometry& g
         const int64_t src = single >= 0 ? single : l;
         if (!have[(size_t) src]) continue;
         const float* d = data.data() + (size_t) (src * N);
-        if (o.cvec_mode == 0) {
+        if (glp) {
+            s[l] = alpha;
+            std::copy_n(d, N, dir.data() + l * N);
+        } else if (mode == 0) {
             double nrm = 0.0;
             for (int64_t j = 0; j < N; ++j) nrm += (double) d[j] * d[j];
             nrm = std::sqrt(nrm);
@@ -79,12 +122,12 @@ bool load_control_vectors(const Options& o, const basalt::core::ModelGeometry& g
         ++steered;
     }
     if (steered == 0) { err = "the control vector has no direction in layers " + std::to_string(first) + ".." + std::to_string(last); return false; }
-    if (!basalt::kernels::cvec_upload(dir, s, o.cvec_mode, first, last, N, g.hc, err)) return false;
-    summary = std::string(o.cvec_mode == 0 ? "project" : "add") + ":" + std::to_string(first) + "-" + std::to_string(last) +
+    if (!basalt::kernels::cvec_upload(dir, s, mode, first, last, g.n_embd, g.hc, err)) return false;
+    summary = std::string(mode == 0 ? "project" : "add") + ":" + std::to_string(first) + "-" + std::to_string(last) +
               (single >= 0 ? ":single" + std::to_string(single) : "");
     // the line llama.cpp's patched build prints, so a log shows the same thing
     basalt::log::info("basalt generate", "control vector mode = %s, dir = %s, layers %d..%d (%d steered)",
-                 o.cvec_mode == 0 ? "project" : "add", single >= 0 ? "single" : "per-layer", first, last, steered);
+                 mode == 0 ? "project" : "add", single >= 0 ? "single" : "per-layer", first, last, steered);
     return true;
 }
 
